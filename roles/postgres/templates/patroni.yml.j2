@@ -1,0 +1,63 @@
+scope: pgcluster
+name: {{ ansible_hostname }}
+
+restapi:
+  listen: 0.0.0.0:8008
+  connect_address: {{ ansible_default_ipv4.address }}:8008
+
+etcd:
+    hosts:{% for host in groups['etcd'] %}
+      {{ hostvars[host]['ansible_default_ipv4']['address'] }}:2379{% if not loop.last %},{% endif %}
+{% endfor %}
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 10
+    maximum_lag_on_failover: 1048576 # 1 MB
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 100
+        shared_buffers: 256MB
+        wal_level: replica
+        hot_standby: "on"
+        wal_log_hints: "on"
+        max_wal_senders: 10
+        max_replication_slots: 10
+        synchronous_commit: "local"
+        synchronous_standby_names: '*'
+
+  initdb:
+    - encoding: UTF8
+    - data-checksums
+
+  pg_hba:
+    - local all postgres peer
+    - host all all 127.0.0.1/32 md5
+    - host all all ::1/128 md5
+    - host all all 0.0.0.0/0 md5
+    - local replication all peer
+    - host replication replicator 127.0.0.1/32 md5
+    - host replication replicator ::1/128 md5
+    - host replication replicator 10.0.0.0/24 md5
+
+postgresql:
+    listen: 0.0.0.0:5432
+    connect_address: {{ ansible_default_ipv4.address }}:5432
+    data_dir: /var/lib/pgsql/data
+    bin_dir: /usr/bin
+    connstring: "host=127.0.0.1 port=5432 user=postgres password=postgres"
+    authentication:
+        superuser:
+            username: postgres
+            password: postgres
+        replication:
+            username: replicator
+            password: replicator_password
+
+
+tags:
+    nofailover: false

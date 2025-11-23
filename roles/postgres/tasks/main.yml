@@ -1,0 +1,97 @@
+- name: Install postgres 15
+  ansible.builtin.dnf:
+    name:
+      - postgresql-server
+      - postgresql-contrib
+      - python3-pip
+      - python3-psycopg2
+      - python3-etcd
+    state: present
+
+- name: Uninstall patroni if present
+  ansible.builtin.pip:
+    name: patroni[etcd]
+    state: absent
+    executable: pip3
+
+- name: Install patroni via pip
+  ansible.builtin.pip:
+    name: patroni[etcd3]
+    executable: pip3
+
+- name: Ensure pg_hba.conf allows replication connections from all cluster nodes
+  block:
+
+    - name: Set pg_hba path
+      ansible.builtin.set_fact:
+        pg_hba_path: "/var/lib/pgsql/data/pg_hba.conf"
+
+    - name: Read current pg_hba.conf
+      ansible.builtin.slurp:
+        src: "{{ pg_hba_path }}"
+      register: pg_hba_content
+
+    - name: Ensure replication entries exist for each cluster node
+      ansible.builtin.lineinfile:
+        path: "{{ pg_hba_path }}"
+        regexp: "^host\\s+replication\\s+replicator\\s+{{ hostvars[item]['ansible_default_ipv4']['address'] }}"
+        line: "host    replication    replicator    {{ hostvars[item]['ansible_default_ipv4']['address'] }}/32    md5"
+        state: present
+        insertbefore: "^local\\s+all\\s+all"  # Insert before local entries
+      loop: "{{ groups['postgres'] }}"
+      when: hostvars[item]['ansible_default_ipv4']['address'] is defined
+      register: pg_hba_modified
+
+    - name: Reload PostgreSQL to apply pg_hba.conf changes
+      ansible.builtin.shell: psql -U postgres -c "SELECT pg_reload_conf();"
+      changed_when: true
+
+    - name: Display updated pg_hba.conf
+      ansible.builtin.command: grep -E "^host.*replication" "{{ pg_hba_path }}"
+      register: pg_hba_replication
+      changed_when: false
+
+    - name: Debug
+      ansible.builtin.debug:
+        msg: "{{ pg_hba_replication.stdout_lines }}"
+
+- name: Create patroni service file
+  ansible.builtin.template:
+    src: patroni.service.j2
+    dest: /etc/systemd/system/patroni.service
+    owner: root
+    group: root
+    mode: '0644'
+
+
+- name: Configure patroni
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: /etc/patroni.yml
+    owner: postgres
+    group: postgres
+    mode: '0644'
+
+- name: Enable and start patroni service on first node
+  ansible.builtin.systemd:
+    name: patroni
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: inventory_hostname == groups['postgres'][0]
+
+- name: Wait for cluster to bootstrap
+  ansible.builtin.wait_for:
+    port: 8008
+    host: "{{ ansible_default_ipv4.address }}"
+    delay: 10
+    timeout: 300
+  when: inventory_hostname == groups['postgres'][0]
+
+- name: Enable and start patroni service on other nodes
+  ansible.builtin.systemd:
+    name: patroni
+    state: restarted
+    enabled: true
+    daemon_reload: true
+  when: inventory_hostname != groups['postgres'][0]
